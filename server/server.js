@@ -1,7 +1,7 @@
 // Background Generator — free-tier backend (Node + Express).
 // Endpoints: register, login, me, plans, subscribe, generate (registers
 // seed+size, checks credit/daily limit), admin users/bonus/limit/plan/
-// free-credits/settings/unlock/change-credentials/toggle-change.
+// free-credits/settings/unlock/make-admin.
 // Passwords are hashed with PBKDF2 + per-user salt; never stored plain.
 // DB: JSON file (server/data/db.json) by default; if DATABASE_URL is set,
 // the schema in supabase/schema.sql should be used instead (see README).
@@ -44,7 +44,6 @@ const PLAN_DEFS = [
 const DEFAULT_SETTINGS = {
   dailyLimit: 20,          // global free daily limit (free users only)
   freeDailyCredits: 100,   // free plan daily credit, added once per day
-  allowAdminChange: true,
   prices: { weekly: 199, monthly: 499, yearly: 4999, lifetime: 9999 },
   plans: {
     weekly: { price: 199, dailyCredits: 50 },
@@ -257,7 +256,22 @@ app.get('/api/admin/users', (req, res) => {
 });
 app.get('/api/admin/settings', (req, res) => {
   if (!requireAdmin(req, res)) return;
-  res.json({ settings: { dailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits, allowAdminChange: db.settings.allowAdminChange, prices: db.settings.prices, plans: planList() } });
+  res.json({ settings: { dailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits, prices: db.settings.prices, plans: planList() } });
+});
+
+// Promote/demote a user to/from admin (multiple admins). An admin cannot
+// demote themselves, and the last admin cannot be demoted, so the app can
+// never be left without an admin.
+app.post('/api/admin/make-admin', (req, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const { userId, isAdmin } = req.body || {};
+  const target = db.users.find(u => u.id === userId);
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+  if (target.id === admin.id && !isAdmin) return res.status(400).json({ error: 'You cannot remove your own admin role.' });
+  if (!isAdmin && db.users.filter(u => u.isAdmin).length <= 1) return res.status(400).json({ error: 'The last admin cannot be removed.' });
+  target.isAdmin = !!isAdmin;
+  saveDb(db); res.json({ ok: true, user: publicUser(target) });
 });
 // One-time extra credit bonus (separate from the daily credit refresh).
 app.post('/api/admin/bonus', (req, res) => {
@@ -333,40 +347,6 @@ app.post('/api/admin/unlock', (req, res) => {
   res.json({ ok: true });
 });
 
-// Change the admin's own email and/or password. The current password must
-// be given, so a stolen session token alone is not enough to take over the
-// admin account. There is no seeded demo admin on the server: the FIRST
-// user to register becomes the admin, so the owner must register first,
-// before sharing the link. Once the owner turns this off (below), the
-// endpoint returns 403 until it is re-enabled directly in the server DB.
-app.post('/api/admin/change-credentials', (req, res) => {
-  const admin = requireAdmin(req, res);
-  if (!admin) return;
-  if (db.settings.allowAdminChange === false) return res.status(403).json({ error: 'Admin credential change is turned off.' });
-  const { currentPassword, newEmail, newPassword } = req.body || {};
-  if (!currentPassword || hashPassword(currentPassword, admin.salt) !== admin.hash) return res.status(401).json({ error: 'Current password is wrong.' });
-  if (newEmail && newEmail !== admin.email) {
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(newEmail)) return res.status(400).json({ error: 'Enter a valid email address.' });
-    if (db.users.find(u => u.email === newEmail)) return res.status(400).json({ error: 'That email is already registered.' });
-    admin.email = newEmail;
-  }
-  if (newPassword) {
-    if (newPassword.length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters.' });
-    admin.salt = crypto.randomBytes(16).toString('hex');
-    admin.hash = hashPassword(newPassword, admin.salt);
-  }
-  if (!newEmail && !newPassword) return res.status(400).json({ error: 'Enter a new email or a new password.' });
-  saveDb(db); res.json({ ok: true, user: publicUser(admin) });
-});
-
-// Turn the admin credential-change option off (or back on, while it is
-// still on). Turning it off is the lock the owner applies after setting
-// their own admin email and password.
-app.post('/api/admin/toggle-change', (req, res) => {
-  const admin = requireAdmin(req, res);
-  if (!admin) return;
-  db.settings.allowAdminChange = !!(req.body && req.body.enabled);
-  saveDb(db); res.json({ ok: true, allowAdminChange: db.settings.allowAdminChange });
-});
-
+// Note: admin email/password change was removed by the owner — multiple
+// admins are used instead (POST /api/admin/make-admin above).
 app.listen(PORT, () => console.log('Background Generator API listening on port ' + PORT));
