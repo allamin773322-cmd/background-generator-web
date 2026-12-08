@@ -44,6 +44,7 @@ const PLAN_DEFS = [
 const DEFAULT_SETTINGS = {
   dailyLimit: 20,          // global free daily limit (free users only)
   freeDailyCredits: 100,   // free plan daily credit, added once per day
+  bkashNumber: '',         // admin's bKash number where users send payment
   prices: { weekly: 199, monthly: 499, yearly: 4999, lifetime: 9999 },
   plans: {
     weekly: { price: 199, dailyCredits: 50 },
@@ -54,12 +55,13 @@ const DEFAULT_SETTINGS = {
 };
 
 function defaultDb() {
-  return { users: [], designs: [], settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)) };
+  return { users: [], designs: [], paymentRequests: [], settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)) };
 }
 function loadDb() {
   try {
     const db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
-    db.users = db.users || []; db.designs = db.designs || [];
+    db.users = db.users || []; db.designs = db.designs || []; db.paymentRequests = db.paymentRequests || [];
+    if (db.settings && db.settings.bkashNumber === undefined) db.settings.bkashNumber = '';
     db.settings = Object.assign(JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), db.settings || {});
     db.settings.prices = Object.assign({}, DEFAULT_SETTINGS.prices, (db.settings.prices || {}));
     db.settings.plans = Object.assign({}, DEFAULT_SETTINGS.plans, (db.settings.plans || {}));
@@ -202,17 +204,17 @@ app.get('/api/me', (req, res) => {
 
 // Public plan list (price + daily credit; subscribers are unlimited).
 app.get('/api/plans', (req, res) => {
-  res.json({ plans: planList(), freeDailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits });
+  res.json({ plans: planList(), freeDailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits, bkashNumber: db.settings.bkashNumber || '' });
 });
 
-// Subscribe / switch plan. Payment is not handled by this free package —
-// the admin (or a payment integration) calls this after payment.
-// Grants today's daily credit installment for the new plan once.
-app.post('/api/subscribe', (req, res) => {
-  const user = userFromToken(req);
-  if (!user) return res.status(401).json({ error: 'Login required.' });
-  const def = PLAN_DEFS.find(p => p.id === (req.body && req.body.plan));
-  if (!def) return res.status(400).json({ error: 'Unknown plan.' });
+// ---- Manual bKash payment + admin approval --------------------------
+// Self-serve activation is CLOSED: clicking a plan no longer activates
+// it. The user pays via bKash, submits their bKash number + transaction
+// ID (or the last 4 digits of the bKash number), and an admin approves
+// the request — only then the plan becomes active (unlimited).
+function isValidBkash(n) { return /^01[3-9]\d{8}$/.test(String(n || '').replace(/[\s-]/g, '')); }
+function isValidTxn(t) { return /^[A-Za-z0-9]{4,30}$/.test(String(t || '').trim()); }
+function activatePlan(user, def) {
   const today = dhakaDate();
   user.plan = def.id;
   user.planExpires = def.days ? new Date(Date.now() + def.days * 24 * 3600 * 1000).toISOString() : null;
@@ -220,8 +222,41 @@ app.post('/api/subscribe', (req, res) => {
   // free daily credit already received today).
   user.credits += (db.settings.plans[def.id] || {}).dailyCredits ?? def.dailyCredits;
   user.lastDailyCreditDate = today;
-  saveDb(db);
-  res.json({ user: publicUser(user) });
+}
+// Old self-serve endpoint: kept only to refuse it clearly. Nobody can
+// activate a plan by calling it — admin approval is required.
+app.post('/api/subscribe', (req, res) => {
+  res.status(403).json({ error: 'পেমেন্ট আবেদন করুন — বিকাশে টাকা পাঠিয়ে নম্বর ও ট্রানজেকশন আইডি দিন। এডমিন অ্যাপ্রুভ করলে প্ল্যান চালু হবে।' });
+});
+// Submit a payment request (bKash number + transaction ID).
+app.post('/api/payment-request', (req, res) => {
+  const user = userFromToken(req);
+  if (!user) return res.status(401).json({ error: 'Login required.' });
+  const body = req.body || {};
+  const def = PLAN_DEFS.find(p => p.id === body.plan);
+  if (!def) return res.status(400).json({ error: 'Unknown plan.' });
+  const bkashNumber = String(body.bkashNumber || '').replace(/[\s-]/g, '');
+  if (!isValidBkash(bkashNumber)) return res.status(400).json({ error: 'সঠিক বিকাশ নম্বর দিন (11 সংখ্যা, 01 দিয়ে শুরু)।' });
+  const txnId = String(body.txnId || '').trim();
+  if (!isValidTxn(txnId)) return res.status(400).json({ error: 'ট্রানজেকশন আইডি অথবা বিকাশ নম্বরের শেষ ৪ সংখ্যা দিন।' });
+  if (planActive(user) && user.plan === def.id) return res.status(400).json({ error: 'এই প্ল্যানটি আপনার ইতিমধ্যে সক্রিয় আছে।' });
+  if (db.paymentRequests.find(r => r.userId === user.id && r.status === 'pending')) {
+    return res.status(400).json({ error: 'আপনার একটি আবেদন ইতিমধ্যে পেন্ডিং আছে — এডমিনের উত্তরের অপেক্ষা করুন।' });
+  }
+  const req2 = {
+    id: 'pr_' + Math.random().toString(36).slice(2, 10),
+    userId: user.id, name: user.name, email: user.email,
+    plan: def.id, price: (db.settings.plans[def.id] || {}).price ?? def.price,
+    bkashNumber, txnId, status: 'pending', createdAt: new Date().toISOString(),
+  };
+  db.paymentRequests.push(req2); saveDb(db);
+  res.json({ ok: true, request: req2 });
+});
+// The logged-in user's own payment requests (newest first).
+app.get('/api/payment-requests/me', (req, res) => {
+  const user = userFromToken(req);
+  if (!user) return res.status(401).json({ error: 'Login required.' });
+  res.json({ requests: db.paymentRequests.filter(r => r.userId === user.id).slice().reverse() });
 });
 
 app.post('/api/generate', (req, res) => {
@@ -256,7 +291,45 @@ app.get('/api/admin/users', (req, res) => {
 });
 app.get('/api/admin/settings', (req, res) => {
   if (!requireAdmin(req, res)) return;
-  res.json({ settings: { dailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits, prices: db.settings.prices, plans: planList() } });
+  res.json({ settings: { dailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits, bkashNumber: db.settings.bkashNumber || '', prices: db.settings.prices, plans: planList() } });
+});
+// Admin's receiving bKash number (shown on the payment form).
+app.post('/api/admin/bkash', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const n = String((req.body && req.body.bkashNumber) || '').replace(/[\s-]/g, '');
+  if (n && !isValidBkash(n)) return res.status(400).json({ error: 'সঠিক বিকাশ নম্বর দিন (11 সংখ্যা, 01 দিয়ে শুরু)।' });
+  db.settings.bkashNumber = n; saveDb(db);
+  res.json({ ok: true, bkashNumber: n });
+});
+// Payment requests for the admin panel (newest first).
+app.get('/api/admin/payment-requests', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ requests: db.paymentRequests.slice().reverse() });
+});
+// Approve a payment request: the plan becomes active (unlimited).
+app.post('/api/admin/payment-requests/:id/approve', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const r = db.paymentRequests.find(x => x.id === req.params.id);
+  if (!r) return res.status(404).json({ error: 'Request not found.' });
+  if (r.status !== 'pending') return res.status(400).json({ error: 'এই আবেদনটি ইতিমধ্যে ' + r.status + '।' });
+  const target = db.users.find(u => u.id === r.userId);
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+  const def = PLAN_DEFS.find(p => p.id === r.plan);
+  if (!def) return res.status(400).json({ error: 'Unknown plan.' });
+  activatePlan(target, def);
+  r.status = 'approved'; r.decidedAt = new Date().toISOString();
+  saveDb(db);
+  res.json({ ok: true, user: publicUser(target) });
+});
+// Reject a payment request: the plan stays free.
+app.post('/api/admin/payment-requests/:id/reject', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const r = db.paymentRequests.find(x => x.id === req.params.id);
+  if (!r) return res.status(404).json({ error: 'Request not found.' });
+  if (r.status !== 'pending') return res.status(400).json({ error: 'এই আবেদনটি ইতিমধ্যে ' + r.status + '।' });
+  r.status = 'rejected'; r.decidedAt = new Date().toISOString();
+  saveDb(db);
+  res.json({ ok: true });
 });
 
 // Promote/demote a user to/from admin (multiple admins). An admin cannot
