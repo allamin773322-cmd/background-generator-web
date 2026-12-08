@@ -1,7 +1,7 @@
 // Background Generator — free-tier backend (Node + Express).
-// Endpoints: register, login, me, plans, subscribe, generate (registers
-// seed+size, checks credit/daily limit), admin users/bonus/limit/plan/
-// free-credits/settings/unlock/make-admin.
+// Endpoints: register, login, me, plans, payment-request, generate
+// (registers seed+size, checks daily limit), admin users/limit/prices/
+// settings/unlock/make-admin/block/remove-user/activate-plan.
 // Passwords are hashed with PBKDF2 + per-user salt; never stored plain.
 // DB: JSON file (server/data/db.json) by default; if DATABASE_URL is set,
 // the schema in supabase/schema.sql should be used instead (see README).
@@ -12,18 +12,18 @@
 // 1. First registered user becomes admin. NO seeded demo admin; the
 //    preview demo login does NOT work here.
 // 2. SUBSCRIBERS ARE ALWAYS UNLIMITED: a user with an active plan has
-//    dailyLimit null — no daily limit is ever applied to them. Plans
-//    have NO daily-limit field, only price + daily credit.
-// 3. DAILY CREDIT REFRESH: every user gets a daily credit amount once
-//    per Asia/Dhaka calendar day — the active plan's daily credit for
-//    subscribers, the free plan's daily credit (admin-set, default 100)
-//    for free users. Applied on login/session/generate, once per day.
+//    dailyLimit null — no daily limit is ever applied to them, and they
+//    generate without any credit system. Plans have only a price.
+// 3. NO CREDIT SYSTEM: there is no credit balance and no daily credit.
+//    Generation is gated ONLY by the daily limit below.
 // 4. FREE USERS: global free daily limit (admin-set, default 20) applies
 //    unless the user has a PERSONAL daily limit. A personal limit is
 //    stored durably on the user, applies every day, and does NOT fall
 //    back to the global limit until the admin changes or removes it.
-// 5. Admin-given credit bonus is a ONE-TIME extra bonus, separate from
-//    the daily credit refresh.
+//    To give one user more, the admin sets that user's personal limit.
+// 5. PAYMENT: a plan activates only after the admin approves the user's
+//    bKash payment request (transaction ID / last 4 digits), or after
+//    the admin directly activates it from the admin panel.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -36,22 +36,21 @@ const DB_FILE = path.join(DB_DIR, 'db.json');
 fs.mkdirSync(DB_DIR, { recursive: true });
 
 const PLAN_DEFS = [
-  { id: 'weekly', name: 'Weekly / এক সপ্তাহ', days: 7, price: 199, dailyCredits: 50 },
-  { id: 'monthly', name: 'Monthly / এক মাস', days: 30, price: 499, dailyCredits: 100 },
-  { id: 'yearly', name: 'Yearly / এক বছর', days: 365, price: 4999, dailyCredits: 200 },
-  { id: 'lifetime', name: 'Lifetime / লাইফটাইম', days: null, price: 9999, dailyCredits: 500 },
+  { id: 'weekly', name: 'Weekly / এক সপ্তাহ', days: 7, price: 199 },
+  { id: 'monthly', name: 'Monthly / এক মাস', days: 30, price: 499 },
+  { id: 'yearly', name: 'Yearly / এক বছর', days: 365, price: 4999 },
+  { id: 'lifetime', name: 'Lifetime / লাইফটাইম', days: null, price: 9999 },
 ];
 const DEFAULT_SETTINGS = {
   dailyLimit: 20,          // global free daily limit (free users only)
-  freeDailyCredits: 100,   // free plan daily credit, added once per day
   bkashNumber: '',         // admin's bKash number where users send payment
   currency: '৳',            // currency symbol shown with prices
   prices: { weekly: 199, monthly: 499, yearly: 4999, lifetime: 9999 },
   plans: {
-    weekly: { price: 199, dailyCredits: 50 },
-    monthly: { price: 499, dailyCredits: 100 },
-    yearly: { price: 4999, dailyCredits: 200 },
-    lifetime: { price: 9999, dailyCredits: 500 },
+    weekly: { price: 199 },
+    monthly: { price: 499 },
+    yearly: { price: 4999 },
+    lifetime: { price: 9999 },
   },
 };
 
@@ -69,7 +68,9 @@ function loadDb() {
     db.settings.prices = Object.assign({}, DEFAULT_SETTINGS.prices, (db.settings.prices || {}));
     db.settings.plans = Object.assign({}, DEFAULT_SETTINGS.plans, (db.settings.plans || {}));
     for (const k of Object.keys(DEFAULT_SETTINGS.plans)) {
-      db.settings.plans[k] = Object.assign({}, DEFAULT_SETTINGS.plans[k], db.settings.plans[k] || {});
+      // Plans have only a price now (no daily credit) — normalize old data.
+      const old = db.settings.plans[k] || {};
+      db.settings.plans[k] = { price: (old.price != null ? old.price : DEFAULT_SETTINGS.plans[k].price) };
     }
     // Migrate old users: personalLimit is the durable per-user override.
     // (Old builds stored the global limit on every user; that is NOT an
@@ -112,7 +113,7 @@ function userFromToken(req) {
 }
 
 // Asia/Dhaka calendar date (YYYY-MM-DD) — the day boundary for the
-// daily credit refresh and the daily usage counter.
+// the daily usage counter (resets each Dhaka day).
 function dhakaDate(d) {
   return new Date(d || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Dhaka' });
 }
@@ -122,20 +123,12 @@ function planActive(user) {
   if (!user.planExpires) return false;
   return new Date(user.planExpires).getTime() > Date.now();
 }
-function effectiveDailyCredits(user) {
-  if (planActive(user)) return (db.settings.plans[user.plan] || {}).dailyCredits || 0;
-  return db.settings.freeDailyCredits;
-}
-// Apply the once-per-day credit refresh (and reset the daily usage
-// counter on a new Dhaka day). Returns true if a refresh was applied.
-// Never credits twice for the same Dhaka date.
+// Reset the daily usage counter on a new Asia/Dhaka day.
+// Returns true if the day changed (usage was reset).
 function applyDailyRefresh(user) {
   const today = dhakaDate();
-  if (user.usedDate !== today) { user.usedDate = today; user.usedToday = 0; }
-  if (user.lastDailyCreditDate === today) return false;
-  user.credits += effectiveDailyCredits(user);
-  user.lastDailyCreditDate = today;
-  return true;
+  if (user.usedDate !== today) { user.usedDate = today; user.usedToday = 0; return true; }
+  return false;
 }
 // Effective daily limit: null = unlimited (subscribers only).
 // Free users: personal override wins, otherwise the global free limit.
@@ -147,16 +140,14 @@ function effectiveDailyLimit(user) {
 function publicUser(u) {
   return {
     id: u.id, name: u.name, email: u.email,
-    credits: u.credits, usedToday: u.usedToday || 0,
+    usedToday: u.usedToday || 0,
     dailyLimit: effectiveDailyLimit(u),       // null = আনলিমিটেড
     personalLimit: u.personalLimit != null ? u.personalLimit : null,
     hasPersonalLimit: u.personalLimit != null,
-    dailyCredits: effectiveDailyCredits(u),   // প্রতিদিনের ক্রেডিট
     isAdmin: !!u.isAdmin,
     plan: u.plan || 'free',
     planActive: planActive(u),
     planExpires: u.planExpires || null,
-    lastDailyCreditDate: u.lastDailyCreditDate || null,
     blocked: !!u.blocked,
     bonusTotal: u.bonusTotal || 0,
   };
@@ -165,7 +156,6 @@ function planList() {
   return PLAN_DEFS.map(d => ({
     id: d.id, name: d.name, days: d.days,
     price: (db.settings.plans[d.id] || {}).price ?? d.price,
-    dailyCredits: (db.settings.plans[d.id] || {}).dailyCredits ?? d.dailyCredits,
     unlimited: true, // সাবস্ক্রিপশন মানেই আনলিমিটেড — কোনো ডেইলি লিমিট নেই
   }));
 }
@@ -184,11 +174,9 @@ app.post('/api/register', (req, res) => {
   const user = {
     id: 'u' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36),
     name: name || 'User', email, salt, hash: hashPassword(password, salt),
-    credits: db.settings.freeDailyCredits, // first day's free daily credit
     personalLimit: null, usedToday: 0, usedDate: today,
-    lastDailyCreditDate: today, // today's daily credit already given above
     isAdmin: db.users.length === 0, // FIRST registered user is admin — no demo admin
-    plan: 'free', planExpires: null, blocked: false, bonusTotal: 0,
+    plan: 'free', planExpires: null, blocked: false,
   };
   db.users.push(user); saveDb(db);
   res.json({ user: publicUser(user), token: tokenFor(user) });
@@ -210,9 +198,9 @@ app.get('/api/me', (req, res) => {
   res.json({ user: publicUser(user) });
 });
 
-// Public plan list (price + daily credit; subscribers are unlimited).
+// Public plan list (price only; subscribers are unlimited).
 app.get('/api/plans', (req, res) => {
-  res.json({ plans: planList(), freeDailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits, bkashNumber: db.settings.bkashNumber || '', currency: db.settings.currency || '৳' });
+  res.json({ plans: planList(), freeDailyLimit: db.settings.dailyLimit, bkashNumber: db.settings.bkashNumber || '', currency: db.settings.currency || '৳' });
 });
 // Admin-added categories (no code change) — shown in the category list.
 app.get('/api/custom-categories', (req, res) => {
@@ -237,26 +225,22 @@ app.delete('/api/admin/custom-category/:id', (req, res) => {
 
 // ---- Manual bKash payment + admin approval --------------------------
 // Self-serve activation is CLOSED: clicking a plan no longer activates
-// it. The user pays via bKash, submits their bKash number + transaction
-// ID (or the last 4 digits of the bKash number), and an admin approves
-// the request — only then the plan becomes active (unlimited).
+// it. The user pays via bKash and submits the transaction ID (or the
+// last 4 digits of the bKash number), and an admin approves the request
+// — only then the plan becomes active (unlimited).
 function isValidBkash(n) { return /^01[3-9]\d{8}$/.test(String(n || '').replace(/[\s-]/g, '')); }
 function isValidTxn(t) { return /^[A-Za-z0-9]{4,30}$/.test(String(t || '').trim()); }
 function activatePlan(user, def) {
-  const today = dhakaDate();
   user.plan = def.id;
   user.planExpires = def.days ? new Date(Date.now() + def.days * 24 * 3600 * 1000).toISOString() : null;
-  // Today's daily credit for the new plan (once per day, on top of any
-  // free daily credit already received today).
-  user.credits += (db.settings.plans[def.id] || {}).dailyCredits ?? def.dailyCredits;
-  user.lastDailyCreditDate = today;
 }
 // Old self-serve endpoint: kept only to refuse it clearly. Nobody can
 // activate a plan by calling it — admin approval is required.
 app.post('/api/subscribe', (req, res) => {
-  res.status(403).json({ error: 'পেমেন্ট আবেদন করুন — বিকাশে টাকা পাঠিয়ে নম্বর ও ট্রানজেকশন আইডি দিন। এডমিন অ্যাপ্রুভ করলে প্ল্যান চালু হবে।' });
+  res.status(403).json({ error: 'পেমেন্ট আবেদন করুন — বিকাশে টাকা পাঠিয়ে ট্রানজেকশন আইডি (অথবা শেষ ৪ সংখ্যা) দিন। এডমিন অ্যাপ্রুভ করলে প্ল্যান চালু হবে।' });
 });
-// Submit a payment request (bKash number + transaction ID).
+// Submit a payment request — only the transaction ID (or the last 4
+// digits of the bKash number). No bKash-number field from the user.
 app.post('/api/payment-request', (req, res) => {
   const user = userFromToken(req);
   if (!user) return res.status(401).json({ error: 'Login required.' });
@@ -264,8 +248,6 @@ app.post('/api/payment-request', (req, res) => {
   const body = req.body || {};
   const def = PLAN_DEFS.find(p => p.id === body.plan);
   if (!def) return res.status(400).json({ error: 'Unknown plan.' });
-  const bkashNumber = String(body.bkashNumber || '').replace(/[\s-]/g, '');
-  if (!isValidBkash(bkashNumber)) return res.status(400).json({ error: 'সঠিক বিকাশ নম্বর দিন (11 সংখ্যা, 01 দিয়ে শুরু)।' });
   const txnId = String(body.txnId || '').trim();
   if (!isValidTxn(txnId)) return res.status(400).json({ error: 'ট্রানজেকশন আইডি অথবা বিকাশ নম্বরের শেষ ৪ সংখ্যা দিন।' });
   if (planActive(user) && user.plan === def.id) return res.status(400).json({ error: 'এই প্ল্যানটি আপনার ইতিমধ্যে সক্রিয় আছে।' });
@@ -276,7 +258,7 @@ app.post('/api/payment-request', (req, res) => {
     id: 'pr_' + Math.random().toString(36).slice(2, 10),
     userId: user.id, name: user.name, email: user.email,
     plan: def.id, price: (db.settings.plans[def.id] || {}).price ?? def.price,
-    bkashNumber, txnId, status: 'pending', createdAt: new Date().toISOString(),
+    txnId, status: 'pending', createdAt: new Date().toISOString(),
   };
   db.paymentRequests.push(req2); saveDb(db);
   res.json({ ok: true, request: req2 });
@@ -295,7 +277,9 @@ app.post('/api/generate', (req, res) => {
   const refreshed = applyDailyRefresh(user);
   const designs = (req.body && req.body.designs) || [];
   if (!designs.length || designs.length > 50) return res.status(400).json({ error: '1-50 designs per request.' });
-  if (user.credits < designs.length) return res.status(402).json({ error: 'Not enough credits.' });
+  // No credit system: only the daily limit gates generation.
+  // Subscribers (limit null) are unlimited; free users get their
+  // global or personal daily limit, reset each Dhaka day.
   const limit = effectiveDailyLimit(user);
   if (limit != null && user.usedToday + designs.length > limit) {
     return res.status(429).json({ error: 'Daily limit reached. Limit: ' + limit + ', used today: ' + user.usedToday + '.' });
@@ -305,9 +289,9 @@ app.post('/api/generate', (req, res) => {
     if (db.designs.find(x => x.width === d.width && x.height === d.height)) return res.status(409).json({ error: 'Duplicate export size: ' + d.width + 'x' + d.height });
   }
   for (const d of designs) db.designs.push({ seed: d.seed, width: d.width, height: d.height, categoryId: d.categoryId, ratio: d.ratio, userId: user.id, createdAt: new Date().toISOString() });
-  user.credits -= designs.length; user.usedToday += designs.length;
+  user.usedToday += designs.length;
   saveDb(db);
-  res.json({ ok: true, registered: designs.length, credits: user.credits, usedToday: user.usedToday, dailyLimit: limit, refreshed });
+  res.json({ ok: true, registered: designs.length, usedToday: user.usedToday, dailyLimit: limit, refreshed });
 });
 
 function requireAdmin(req, res) {
@@ -321,28 +305,23 @@ app.get('/api/admin/users', (req, res) => {
 });
 app.get('/api/admin/settings', (req, res) => {
   if (!requireAdmin(req, res)) return;
-  res.json({ settings: { dailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits, bkashNumber: db.settings.bkashNumber || '', currency: db.settings.currency || '৳', prices: db.settings.prices, plans: planList() } });
+  res.json({ settings: { dailyLimit: db.settings.dailyLimit, bkashNumber: db.settings.bkashNumber || '', currency: db.settings.currency || '৳', prices: db.settings.prices, plans: planList() } });
 });
-// Save all subscription prices + daily credits + currency + free daily
-// credit in one go (the Subscription Prices form in the admin panel).
+// Save all subscription prices + currency in one go (the Subscription
+// Prices form in the admin panel). Plans have only a price — no credit.
 app.post('/api/admin/prices', (req, res) => {
   if (!requireAdmin(req, res)) return;
   const body = req.body || {};
-  const prices = body.prices || {}, dcs = body.dailyCredits || {};
+  const prices = body.prices || {};
   for (const k of Object.keys(DEFAULT_SETTINGS.plans)) {
-    const price = parseInt(prices[k], 10), dc = parseInt(dcs[k], 10);
-    if (!(price >= 0) || !(dc >= 0)) return res.status(400).json({ error: 'সব দাম ও প্রতিদিনের ক্রেডিট সঠিকভাবে দিন (০ বা তার বেশি)।' });
-    db.settings.plans[k] = { price, dailyCredits: dc };
+    const price = parseInt(prices[k], 10);
+    if (!(price >= 0)) return res.status(400).json({ error: 'সব দাম সঠিকভাবে দিন (০ বা তার বেশি)।' });
+    db.settings.plans[k] = { price };
     db.settings.prices[k] = price;
   }
   if (body.currency !== undefined) db.settings.currency = String(body.currency).slice(0, 8) || '৳';
-  if (body.freeDailyCredits !== undefined) {
-    const fdc = parseInt(body.freeDailyCredits, 10);
-    if (!(fdc >= 0)) return res.status(400).json({ error: 'ফ্রি প্রতিদিনের ক্রেডিট সঠিকভাবে দিন।' });
-    db.settings.freeDailyCredits = fdc;
-  }
   saveDb(db);
-  res.json({ ok: true, plans: planList(), freeDailyCredits: db.settings.freeDailyCredits, currency: db.settings.currency });
+  res.json({ ok: true, plans: planList(), currency: db.settings.currency });
 });
 // Admin directly activates (admits) a plan for a user — no payment
 // request needed. plan 'free' removes the subscription again.
@@ -438,15 +417,6 @@ app.post('/api/admin/make-admin', (req, res) => {
   target.isAdmin = !!isAdmin;
   saveDb(db); res.json({ ok: true, user: publicUser(target) });
 });
-// One-time extra credit bonus (separate from the daily credit refresh).
-app.post('/api/admin/bonus', (req, res) => {
-  if (!requireAdmin(req, res)) return;
-  const target = db.users.find(u => u.id === req.body.userId || u.email === req.body.userId);
-  if (!target) return res.status(404).json({ error: 'User not found.' });
-  const amt = Math.max(0, parseInt(req.body.amount, 10) || 0);
-  target.credits += amt; target.bonusTotal = (target.bonusTotal || 0) + amt;
-  saveDb(db); res.json({ ok: true, credits: target.credits });
-});
 // Set a PERSONAL daily limit for one user (stored durably, applies every
 // day, never falls back to the global limit until changed/removed), or
 // set the global free daily limit when no userId is given.
@@ -470,28 +440,6 @@ app.post('/api/admin/limit', (req, res) => {
   if (!(limit > 0)) return res.status(400).json({ error: 'Limit must be a positive number.' });
   db.settings.dailyLimit = limit; saveDb(db);
   res.json({ ok: true, dailyLimit: db.settings.dailyLimit });
-});
-// Free plan's daily credit (added once per Dhaka day to free users).
-app.post('/api/admin/free-credits', (req, res) => {
-  if (!requireAdmin(req, res)) return;
-  const amount = parseInt(req.body.amount, 10);
-  if (!(amount >= 0)) return res.status(400).json({ error: 'Amount must be 0 or more.' });
-  db.settings.freeDailyCredits = amount; saveDb(db);
-  res.json({ ok: true, freeDailyCredits: amount });
-});
-// One plan's price + DAILY CREDIT (no daily-limit field exists for plans).
-app.post('/api/admin/plan', (req, res) => {
-  if (!requireAdmin(req, res)) return;
-  const def = PLAN_DEFS.find(p => p.id === (req.body && req.body.plan));
-  if (!def) return res.status(400).json({ error: 'Unknown plan.' });
-  const price = parseInt(req.body.price, 10);
-  const dailyCredits = parseInt(req.body.dailyCredits, 10);
-  if (!(price >= 0)) return res.status(400).json({ error: 'Price must be 0 or more.' });
-  if (!(dailyCredits >= 0)) return res.status(400).json({ error: 'Daily credit must be 0 or more.' });
-  db.settings.plans[def.id] = { price, dailyCredits };
-  db.settings.prices[def.id] = price;
-  saveDb(db);
-  res.json({ ok: true, plans: planList() });
 });
 app.post('/api/admin/price', (req, res) => {
   if (!requireAdmin(req, res)) return;
