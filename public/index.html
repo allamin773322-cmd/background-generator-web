@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Background Generator — ব্যাকগ্রাউন্ড জেনারেটর</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>🎨 Background Generator</h1>
+    <p>৩৬০ ক্যাটাগরি • ইউনিক ডিজাইন • মাইক্রোস্টক-রেডি এক্সপোর্ট</p>
+  </div>
+  <div>
+    <span id="modeBadge" class="badge offline">Demo / অফলাইন মোড</span>
+    <span id="userBadge" class="badge">লগইন করা হয়নি</span>
+  </div>
+</header>
+<main>
+  <div class="warn" id="demoWarn">⚠️ Demo মোড: কোনো সার্ভার ঠিকানা (API_URL) দেওয়া হয়নি, তাই সবকিছু এই ব্রাউজারেই চলছে (localStorage)। সার্ভার চালু হলে <code>config.js</code>-এ <code>apiUrl</code> বসান — তখন লগইন, ক্রেডিট, লিমিট ও ইউনিকনেস সবার জন্য এক জায়গায় সিঙ্ক হবে।</div>
+
+  <section class="card" id="authCard">
+    <h2>লগইন / রেজিস্টার — Login / Register</h2>
+    <div class="row">
+      <div><label>নাম / Name</label><input id="nameInput" type="text" placeholder="Asraful" autocomplete="name"></div>
+      <div><label>ইমেইল / Email</label><input id="emailInput" type="email" placeholder="you@example.com" autocomplete="email"></div>
+      <div><label>পাসওয়ার্ড / Password</label><input id="passwordInput" type="password" placeholder="••••••••" autocomplete="current-password"></div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button id="loginBtn">লগইন</button>
+      <button id="registerBtn" class="secondary">রেজিস্টার</button>
+      <button id="logoutBtn" class="secondary hidden">লগআউট</button>
+    </div>
+    <p class="note" id="authMsg"></p>
+    <p class="note">Demo মোডে যেকোনো নাম/ইমেইল দিয়ে লগইন করা যায়, কিন্তু Demo মোডে এডমিন প্যানেল খোলে না। আসল সার্ভারে পাসওয়ার্ড PBKDF2 হ্যাশে থাকে, কখনো প্লেইন টেক্সটে নয়। সার্ভারে কোনো ডেমো এডমিন নেই — প্রথম রেজিস্টার করা ইউজারই এডমিন হয়।</p>
+  </section>
+
+  <section class="stats">
+    <div class="stat"><b id="creditStat">100</b><span>ক্রেডিট / Credits</span></div>
+    <div class="stat"><b id="dailyCreditStat">+100 / দিন</b><span>প্রতিদিনের ক্রেডিট (রিফ্রেশ)</span></div>
+    <div class="stat"><b id="todayStat">0 / 20</b><span>আজকের ব্যবহার / Daily usage</span></div>
+    <div class="stat"><b id="designStat">0</b><span>মোট ডিজাইন / Designs</span></div>
+    <div class="stat"><b id="syncStat">—</b><span>সিঙ্ক / Sync</span></div>
+  </section>
+
+  <div class="tabs">
+    <button class="active" data-tab="generate">জেনারেট / Generate</button>
+    <button data-tab="my">আমার ডিজাইন / My Designs</button>
+    <button data-tab="plans">সাবস্ক্রিপশন / Plans</button>
+    <button data-tab="admin" id="adminTabBtn" class="hidden">এডমিন প্যানেল / Admin</button>
+  </div>
+
+  <section class="card" id="tab-generate">
+    <h2>ডিজাইন তৈরি করুন — Generate Designs</h2>
+    <label>ক্যাটাগরি খুঁজুন / Search category</label>
+    <input id="catSearch" type="text" placeholder="যেমন: Gradient, Marble, Galaxy…">
+    <label>ক্যাটাগরি / Category</label>
+    <select id="catSelect"></select>
+    <div class="row">
+      <div><label>কত পিস / Quantity (1–50)</label><input id="qtyInput" type="number" min="1" max="50" value="5"></div>
+      <div><label>রেশিও / Ratio</label>
+        <select id="ratioSelect">
+          <option value="1:1">1:1 — Square (5000–5500 px)</option>
+          <option value="4:5">4:5 — Portrait (4400–4880 × 5500–6100)</option>
+          <option value="16:9">16:9 — Desktop (6000–6500 × 3000–3500)</option>
+          <option value="9:16">9:16 — Mobile (3000–3500 × 6000–6500)</option>
+          <option value="3:2">3:2 — Landscape (6000–6500 × 4000–4400)</option>
+          <option value="2:3">2:3 — Portrait (4000–4400 × 6000–6500)</option>
+          <option value="custom">Custom — নিজের সাইজ লিখুন</option>
+        </select>
+      </div>
+    </div>
+    <div class="row hidden" id="customSizeRow" style="margin-top:12px">
+      <div><label>কাস্টম Width (px)</label><input id="customWInput" type="number" min="100" value="5000"></div>
+      <div><label>কাস্টম Height (px)</label><input id="customHInput" type="number" min="100" value="5000"></div>
+    </div>
+    <div style="margin-top:12px"><button id="generateBtn">✨ জেনারেট করুন / Generate</button></div>
+    <p class="note" id="genMsg"></p>
+    <div class="grid" id="resultsGrid"></div>
+  </section>
+
+  <section class="card hidden" id="tab-my">
+    <h2>আমার ডিজাইন — My Designs</h2>
+    <p class="note">এই ব্রাউজারে তৈরি ডিজাইনগুলো এখানে থাকে। সার্ভার চালু হলে এগুলো সার্ভার থেকেও লোড হবে।</p>
+    <div class="grid" id="myGrid"></div>
+  </section>
+
+  <section class="card hidden" id="tab-plans">
+    <h2>সাবস্ক্রিপশন প্ল্যান — Subscription Plans</h2>
+    <div class="row" id="plansRow"></div>
+    <p class="note">সাবস্ক্রিপশন মানেই আনলিমিটেড — কোনো ডেইলি লিমিট নেই। প্ল্যানে শুধু দাম আর প্রতিদিনের ক্রেডিট থাকে; প্রতিদিনের ক্রেডিট প্রতিদিন (ঢাকার তারিখ অনুযায়ী) একবার করে ব্যালেন্সে যোগ হয়। দাম এডমিন সেট করেন। Demo মোডে প্ল্যান বেছে নিলে শুধু দেখানো হয় — আসল পেমেন্ট এই ডেমোতে নেই।</p>
+  </section>
+
+  <section class="card hidden" id="tab-admin">
+    <h2>এডমিন প্যানেল — Admin Panel</h2>
+    <p class="note">শুধু এডমিন দেখতে পারেন। প্যানেল খুলতে এডমিন পাসওয়ার্ড আবার দিতে হবে (সার্ভারে যাচাই হয়)।</p>
+    <div class="row">
+      <div><label>এডমিন পাসওয়ার্ড / Admin password</label><input id="adminPwInput" type="password" autocomplete="current-password"></div>
+      <div><label>&nbsp;</label><button id="unlockAdminBtn" class="secondary">এডমিন প্যানেল আনলক করুন</button></div>
+    </div>
+    <p class="note" id="unlockMsg"></p>
+    <div id="adminBody" class="hidden">
+    <h3>ব্যবহারকারী — Users</h3>
+    <p class="note">প্রত্যেক ইউজারের নাম ও ইমেইল এড্রেসের পাশেই বোনাস দেওয়ার ঘর আর ব্যক্তিগত ডেইলি লিমিট বসানোর ঘর আছে। ব্যক্তিগত লিমিট একবার সেট করলে প্রতিদিন সেটাই প্রযোজ্য হবে — এডমিন না বদলালে বা না মুছলে সবার লিমিটে ফিরে যাবে না। সাবস্ক্রাইবাররা আনলিমিটেড — তাদের লিমিটের ঘর দেখানো হয় না।</p>
+    <div id="adminUsers"></div>
+    <h3 style="margin-top:20px">ফ্রি প্ল্যানের সেটিংস — Free plan settings</h3>
+    <div class="row" style="margin-top:12px">
+      <div><label>সবার ডেইলি লিমিট / Global free daily limit</label><input id="globalLimitInput" type="number" value="20"></div>
+      <div><label>&nbsp;</label><button id="saveLimitBtn" class="secondary">সেভ করুন</button></div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <div><label>ফ্রি প্ল্যানের প্রতিদিনের ক্রেডিট / Free daily credit</label><input id="freeCreditsInput" type="number" value="100"></div>
+      <div><label>&nbsp;</label><button id="saveFreeCreditsBtn" class="secondary">সেভ করুন</button></div>
+    </div>
+    <p class="note">ফ্রি ইউজাররা প্রতিদিন একবার এই পরিমাণ ক্রেডিট পাবে (ঢাকার তারিখ অনুযায়ী)। এটা একবারের বোনাস নয়।</p>
+    <h3 style="margin-top:20px">সাবস্ক্রিপশন প্ল্যান — Subscription plans</h3>
+    <p class="note">প্ল্যানে শুধু দাম আর প্রতিদিনের ক্রেডিট সেট করা যায় — ডেইলি লিমিটের ঘর নেই, কারণ সাবস্ক্রাইবাররা সবসময় আনলিমিটেড।</p>
+    <div class="row">
+      <div><label>প্ল্যান / Plan</label>
+        <select id="planSelect">
+          <option value="weekly">Weekly / এক সপ্তাহ</option>
+          <option value="monthly">Monthly / এক মাস</option>
+          <option value="yearly">Yearly / এক বছর</option>
+          <option value="lifetime">Lifetime / লাইফটাইম</option>
+        </select>
+      </div>
+      <div><label>দাম / Price (৳)</label><input id="planPriceInput" type="number" value="199"></div>
+      <div><label>প্রতিদিনের ক্রেডিট / Daily credit</label><input id="planDailyInput" type="number" value="50"></div>
+      <div><label>&nbsp;</label><button id="savePlanBtn" class="secondary">প্ল্যান সেভ করুন</button></div>
+    </div>
+    <h3 style="margin-top:20px">এডমিন মেইল / পাসওয়ার্ড বদলান — Change admin email / password</h3>
+    <p class="note">সার্ভারে কোনো ডেমো এডমিন নেই — প্রথম রেজিস্টার করা ইউজারই এডমিন। নিজের মেইল/পাসওয়ার্ড এখানে বসিয়ে সেভ করুন, তারপর নিচের বোতামে অপশনটা বন্ধ করে দিন। বদলাতে বর্তমান পাসওয়ার্ড লাগবে।</p>
+    <div class="row">
+      <div><label>বর্তমান পাসওয়ার্ড / Current password</label><input id="curPwInput" type="password" autocomplete="current-password"></div>
+      <div><label>নতুন মেইল / New email</label><input id="newEmailInput" type="email" placeholder="you@example.com" autocomplete="email"></div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <div><label>নতুন পাসওয়ার্ড / New password</label><input id="newPwInput" type="password" autocomplete="new-password"></div>
+      <div><label>নতুন পাসওয়ার্ড আবার / Confirm new password</label><input id="confirmPwInput" type="password" autocomplete="new-password"></div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <div><label><input id="showPwCheck" type="checkbox" style="width:auto"> পাসওয়ার্ড দেখান / Show passwords</label></div>
+      <div><label>&nbsp;</label><button id="changeCredsBtn" class="secondary">মেইল / পাসওয়ার্ড সেভ করুন</button></div>
+    </div>
+    <p class="note" id="credsMsg"></p>
+    <div class="row" style="margin-top:12px">
+      <div><label>&nbsp;</label><button id="disableChangeBtn" class="secondary">চেঞ্জের অপশন বন্ধ করুন / Turn off credential change</button></div>
+    </div>
+    <p class="note" id="adminMsg"></p>
+    </div>
+  </section>
+</main>
+<footer>Background Generator • Microstock-ready • Demo মোডে ইউনিকনেস শুধু এই ব্রাউজারে; সার্ভারে গ্লোবাল ইউনিকনেস নিশ্চিত হয়।</footer>
+<script src="config.js"></script>
+<script src="categories.js"></script>
+<script src="generator.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
