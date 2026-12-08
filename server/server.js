@@ -45,6 +45,7 @@ const DEFAULT_SETTINGS = {
   dailyLimit: 20,          // global free daily limit (free users only)
   freeDailyCredits: 100,   // free plan daily credit, added once per day
   bkashNumber: '',         // admin's bKash number where users send payment
+  currency: '৳',            // currency symbol shown with prices
   prices: { weekly: 199, monthly: 499, yearly: 4999, lifetime: 9999 },
   plans: {
     weekly: { price: 199, dailyCredits: 50 },
@@ -55,13 +56,15 @@ const DEFAULT_SETTINGS = {
 };
 
 function defaultDb() {
-  return { users: [], designs: [], paymentRequests: [], settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)) };
+  return { users: [], designs: [], paymentRequests: [], customCategories: [], settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)) };
 }
 function loadDb() {
   try {
     const db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
     db.users = db.users || []; db.designs = db.designs || []; db.paymentRequests = db.paymentRequests || [];
+    db.customCategories = db.customCategories || [];
     if (db.settings && db.settings.bkashNumber === undefined) db.settings.bkashNumber = '';
+    if (db.settings && db.settings.currency === undefined) db.settings.currency = '৳';
     db.settings = Object.assign(JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), db.settings || {});
     db.settings.prices = Object.assign({}, DEFAULT_SETTINGS.prices, (db.settings.prices || {}));
     db.settings.plans = Object.assign({}, DEFAULT_SETTINGS.plans, (db.settings.plans || {}));
@@ -75,6 +78,8 @@ function loadDb() {
       if (u.personalLimit === undefined) u.personalLimit = null;
       if (u.lastDailyCreditDate === undefined) u.lastDailyCreditDate = null;
       if (u.planExpires === undefined) u.planExpires = null;
+      if (u.blocked === undefined) u.blocked = false;
+      if (u.bonusTotal === undefined) u.bonusTotal = 0;
       if (!u.plan) u.plan = 'free';
     }
     return db;
@@ -152,6 +157,8 @@ function publicUser(u) {
     planActive: planActive(u),
     planExpires: u.planExpires || null,
     lastDailyCreditDate: u.lastDailyCreditDate || null,
+    blocked: !!u.blocked,
+    bonusTotal: u.bonusTotal || 0,
   };
 }
 function planList() {
@@ -181,7 +188,7 @@ app.post('/api/register', (req, res) => {
     personalLimit: null, usedToday: 0, usedDate: today,
     lastDailyCreditDate: today, // today's daily credit already given above
     isAdmin: db.users.length === 0, // FIRST registered user is admin — no demo admin
-    plan: 'free', planExpires: null,
+    plan: 'free', planExpires: null, blocked: false, bonusTotal: 0,
   };
   db.users.push(user); saveDb(db);
   res.json({ user: publicUser(user), token: tokenFor(user) });
@@ -191,6 +198,7 @@ app.post('/api/login', (req, res) => {
   const { email, password } = req.body || {};
   const user = db.users.find(u => u.email === email);
   if (!user || hashPassword(password, user.salt) !== user.hash) return res.status(401).json({ error: 'Wrong email or password.' });
+  if (user.blocked) return res.status(403).json({ error: 'এই অ্যাকাউন্ট ব্লক করা হয়েছে — এডমিনের সাথে যোগাযোগ করুন।' });
   if (applyDailyRefresh(user)) saveDb(db);
   res.json({ user: publicUser(user), token: tokenFor(user) });
 });
@@ -204,7 +212,27 @@ app.get('/api/me', (req, res) => {
 
 // Public plan list (price + daily credit; subscribers are unlimited).
 app.get('/api/plans', (req, res) => {
-  res.json({ plans: planList(), freeDailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits, bkashNumber: db.settings.bkashNumber || '' });
+  res.json({ plans: planList(), freeDailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits, bkashNumber: db.settings.bkashNumber || '', currency: db.settings.currency || '৳' });
+});
+// Admin-added categories (no code change) — shown in the category list.
+app.get('/api/custom-categories', (req, res) => {
+  res.json({ categories: db.customCategories });
+});
+app.post('/api/admin/custom-category', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const name = String((req.body && req.body.name) || '').trim();
+  if (!name || name.length > 60) return res.status(400).json({ error: 'ক্যাটাগরির নাম দিন (সর্বোচ্চ ৬০ অক্ষর)।' });
+  if (db.customCategories.find(c => c.name.toLowerCase() === name.toLowerCase())) return res.status(400).json({ error: 'এই নামে ক্যাটাগরি ইতিমধ্যে আছে।' });
+  const cat = { id: 'c' + Date.now().toString(36), name, createdAt: new Date().toISOString() };
+  db.customCategories.push(cat); saveDb(db);
+  res.json({ ok: true, category: cat });
+});
+app.delete('/api/admin/custom-category/:id', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const i = db.customCategories.findIndex(c => c.id === req.params.id);
+  if (i < 0) return res.status(404).json({ error: 'Category not found.' });
+  db.customCategories.splice(i, 1); saveDb(db);
+  res.json({ ok: true });
 });
 
 // ---- Manual bKash payment + admin approval --------------------------
@@ -232,6 +260,7 @@ app.post('/api/subscribe', (req, res) => {
 app.post('/api/payment-request', (req, res) => {
   const user = userFromToken(req);
   if (!user) return res.status(401).json({ error: 'Login required.' });
+  if (user.blocked) return res.status(403).json({ error: 'এই অ্যাকাউন্ট ব্লক করা হয়েছে।' });
   const body = req.body || {};
   const def = PLAN_DEFS.find(p => p.id === body.plan);
   if (!def) return res.status(400).json({ error: 'Unknown plan.' });
@@ -262,6 +291,7 @@ app.get('/api/payment-requests/me', (req, res) => {
 app.post('/api/generate', (req, res) => {
   const user = userFromToken(req);
   if (!user) return res.status(401).json({ error: 'Login required.' });
+  if (user.blocked) return res.status(403).json({ error: 'এই অ্যাকাউন্ট ব্লক করা হয়েছে।' });
   const refreshed = applyDailyRefresh(user);
   const designs = (req.body && req.body.designs) || [];
   if (!designs.length || designs.length > 50) return res.status(400).json({ error: '1-50 designs per request.' });
@@ -291,7 +321,69 @@ app.get('/api/admin/users', (req, res) => {
 });
 app.get('/api/admin/settings', (req, res) => {
   if (!requireAdmin(req, res)) return;
-  res.json({ settings: { dailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits, bkashNumber: db.settings.bkashNumber || '', prices: db.settings.prices, plans: planList() } });
+  res.json({ settings: { dailyLimit: db.settings.dailyLimit, freeDailyCredits: db.settings.freeDailyCredits, bkashNumber: db.settings.bkashNumber || '', currency: db.settings.currency || '৳', prices: db.settings.prices, plans: planList() } });
+});
+// Save all subscription prices + daily credits + currency + free daily
+// credit in one go (the Subscription Prices form in the admin panel).
+app.post('/api/admin/prices', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const body = req.body || {};
+  const prices = body.prices || {}, dcs = body.dailyCredits || {};
+  for (const k of Object.keys(DEFAULT_SETTINGS.plans)) {
+    const price = parseInt(prices[k], 10), dc = parseInt(dcs[k], 10);
+    if (!(price >= 0) || !(dc >= 0)) return res.status(400).json({ error: 'সব দাম ও প্রতিদিনের ক্রেডিট সঠিকভাবে দিন (০ বা তার বেশি)।' });
+    db.settings.plans[k] = { price, dailyCredits: dc };
+    db.settings.prices[k] = price;
+  }
+  if (body.currency !== undefined) db.settings.currency = String(body.currency).slice(0, 8) || '৳';
+  if (body.freeDailyCredits !== undefined) {
+    const fdc = parseInt(body.freeDailyCredits, 10);
+    if (!(fdc >= 0)) return res.status(400).json({ error: 'ফ্রি প্রতিদিনের ক্রেডিট সঠিকভাবে দিন।' });
+    db.settings.freeDailyCredits = fdc;
+  }
+  saveDb(db);
+  res.json({ ok: true, plans: planList(), freeDailyCredits: db.settings.freeDailyCredits, currency: db.settings.currency });
+});
+// Admin directly activates (admits) a plan for a user — no payment
+// request needed. plan 'free' removes the subscription again.
+app.post('/api/admin/activate-plan', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const target = db.users.find(u => u.id === req.body.userId);
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+  const planId = req.body.plan;
+  if (planId === 'free') {
+    target.plan = 'free'; target.planExpires = null; saveDb(db);
+    return res.json({ ok: true, user: publicUser(target) });
+  }
+  const def = PLAN_DEFS.find(p => p.id === planId);
+  if (!def) return res.status(400).json({ error: 'Unknown plan.' });
+  activatePlan(target, def);
+  saveDb(db);
+  res.json({ ok: true, user: publicUser(target) });
+});
+// Block / unblock a user (blocked users cannot log in or generate).
+app.post('/api/admin/block', (req, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const target = db.users.find(u => u.id === req.body.userId);
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+  if (target.id === admin.id) return res.status(400).json({ error: 'নিজেকে ব্লক করা যায় না।' });
+  target.blocked = !!req.body.blocked; saveDb(db);
+  res.json({ ok: true, blocked: target.blocked });
+});
+// Remove a user (not yourself, never the last admin).
+app.post('/api/admin/remove-user', (req, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const i = db.users.findIndex(u => u.id === req.body.userId);
+  if (i < 0) return res.status(404).json({ error: 'User not found.' });
+  const target = db.users[i];
+  if (target.id === admin.id) return res.status(400).json({ error: 'নিজেকে মোছা যায় না।' });
+  if (target.isAdmin && db.users.filter(u => u.isAdmin).length <= 1) return res.status(400).json({ error: 'শেষ এডমিনকে মোছা যায় না।' });
+  db.users.splice(i, 1);
+  db.paymentRequests = db.paymentRequests.filter(r => r.userId !== target.id);
+  saveDb(db);
+  res.json({ ok: true });
 });
 // Admin's receiving bKash number (shown on the payment form).
 app.post('/api/admin/bkash', (req, res) => {
@@ -351,7 +443,8 @@ app.post('/api/admin/bonus', (req, res) => {
   if (!requireAdmin(req, res)) return;
   const target = db.users.find(u => u.id === req.body.userId || u.email === req.body.userId);
   if (!target) return res.status(404).json({ error: 'User not found.' });
-  target.credits += Math.max(0, parseInt(req.body.amount, 10) || 0);
+  const amt = Math.max(0, parseInt(req.body.amount, 10) || 0);
+  target.credits += amt; target.bonusTotal = (target.bonusTotal || 0) + amt;
   saveDb(db); res.json({ ok: true, credits: target.credits });
 });
 // Set a PERSONAL daily limit for one user (stored durably, applies every
