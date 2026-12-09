@@ -24,6 +24,14 @@
 // 5. PAYMENT: a plan activates only after the admin approves the user's
 //    bKash payment request (transaction ID / last 4 digits), or after
 //    the admin directly activates it from the admin panel.
+// 6. ROLES: there is exactly one OWNER (the first registered user;
+//    isOwner=true) plus any number of sub-admins (isAdmin=true,
+//    isOwner=false). Sub-admins may approve/reject payment requests and
+//    unlock the panel with their own password; every other
+//    /api/admin/* endpoint is owner-only, and GET /api/admin/users
+//    additionally needs a short-lived (15 min) owner token from
+//    POST /api/admin/owner-unlock. The owner can never be demoted or
+//    removed — transfer ownership first.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -80,8 +88,15 @@ function loadDb() {
       if (u.lastDailyCreditDate === undefined) u.lastDailyCreditDate = null;
       if (u.planExpires === undefined) u.planExpires = null;
       if (u.blocked === undefined) u.blocked = false;
-      if (u.bonusTotal === undefined) u.bonusTotal = 0;
+      if (u.isOwner === undefined) u.isOwner = false;
       if (!u.plan) u.plan = 'free';
+    }
+    // Owner migration: exactly one owner. If no user has isOwner yet
+    // (DBs created before roles existed), the earliest-registered admin
+    // (first admin in db.users order) becomes the owner.
+    if (db.users.length && !db.users.some(u => u.isOwner)) {
+      const firstAdmin = db.users.find(u => u.isAdmin);
+      if (firstAdmin) { firstAdmin.isOwner = true; saveDb(db); }
     }
     return db;
   } catch (e) { return defaultDb(); }
@@ -109,6 +124,31 @@ function userFromToken(req) {
     const p = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
     if (p.exp < Date.now()) return null;
     return db.users.find(u => u.id === p.id) || null;
+  } catch (e) { return null; }
+}
+
+// Short-lived OWNER token (15 min) — required together with the owner
+// role to list users (GET /api/admin/users). Same HMAC scheme as the
+// session token: base64url JSON payload + HMAC-SHA256 signature.
+const OWNER_TOKEN_TTL_MS = 15 * 60 * 1000; // 900 seconds
+function ownerTokenFor(user) {
+  const payload = Buffer.from(JSON.stringify({ owner: true, userId: user.id, exp: Date.now() + OWNER_TOKEN_TTL_MS })).toString('base64url');
+  const sig = crypto.createHmac('sha256', JWT_SECRET).update(payload).digest('base64url');
+  return payload + '.' + sig;
+}
+function ownerFromToken(req) {
+  const token = req.headers['x-owner-token'] || '';
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const sig = crypto.createHmac('sha256', JWT_SECRET).update(parts[0]).digest('base64url');
+  if (sig !== parts[1]) return null;
+  try {
+    const p = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    if (!p.owner || p.exp < Date.now()) return null;
+    const owner = db.users.find(u => u.isOwner);
+    if (!owner || owner.id !== p.userId) return null;
+    return owner;
   } catch (e) { return null; }
 }
 
@@ -145,11 +185,11 @@ function publicUser(u) {
     personalLimit: u.personalLimit != null ? u.personalLimit : null,
     hasPersonalLimit: u.personalLimit != null,
     isAdmin: !!u.isAdmin,
+    isOwner: !!u.isOwner,
     plan: u.plan || 'free',
     planActive: planActive(u),
     planExpires: u.planExpires || null,
     blocked: !!u.blocked,
-    bonusTotal: u.bonusTotal || 0,
   };
 }
 function planList() {
@@ -162,7 +202,7 @@ function planList() {
 
 const app = express();
 app.use(express.json());
-app.use((req, res, next) => { res.header('Access-Control-Allow-Origin', '*'); res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization'); res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS'); if (req.method === 'OPTIONS') return res.sendStatus(204); next(); });
+app.use((req, res, next) => { res.header('Access-Control-Allow-Origin', '*'); res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Owner-Token'); res.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS'); if (req.method === 'OPTIONS') return res.sendStatus(204); next(); });
 app.get('/api/health', (req, res) => res.json({ ok: true }));
 
 app.post('/api/register', (req, res) => {
@@ -176,6 +216,7 @@ app.post('/api/register', (req, res) => {
     name: name || 'User', email, salt, hash: hashPassword(password, salt),
     personalLimit: null, usedToday: 0, usedDate: today,
     isAdmin: db.users.length === 0, // FIRST registered user is admin — no demo admin
+    isOwner: db.users.length === 0, // ... and the OWNER (exactly one owner)
     plan: 'free', planExpires: null, blocked: false,
   };
   db.users.push(user); saveDb(db);
@@ -207,7 +248,7 @@ app.get('/api/custom-categories', (req, res) => {
   res.json({ categories: db.customCategories });
 });
 app.post('/api/admin/custom-category', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireOwner(req, res)) return;
   const name = String((req.body && req.body.name) || '').trim();
   if (!name || name.length > 60) return res.status(400).json({ error: 'ক্যাটাগরির নাম দিন (সর্বোচ্চ ৬০ অক্ষর)।' });
   if (db.customCategories.find(c => c.name.toLowerCase() === name.toLowerCase())) return res.status(400).json({ error: 'এই নামে ক্যাটাগরি ইতিমধ্যে আছে।' });
@@ -216,7 +257,7 @@ app.post('/api/admin/custom-category', (req, res) => {
   res.json({ ok: true, category: cat });
 });
 app.delete('/api/admin/custom-category/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireOwner(req, res)) return;
   const i = db.customCategories.findIndex(c => c.id === req.params.id);
   if (i < 0) return res.status(404).json({ error: 'Category not found.' });
   db.customCategories.splice(i, 1); saveDb(db);
@@ -299,18 +340,27 @@ function requireAdmin(req, res) {
   if (!user || !user.isAdmin) { res.status(403).json({ error: 'Admin only.' }); return null; }
   return user;
 }
+// Owner-only guard: the caller must be an admin AND the owner.
+function requireOwner(req, res) {
+  const user = userFromToken(req);
+  if (!user || !user.isAdmin || !user.isOwner) { res.status(403).json({ error: 'Owner only.' }); return null; }
+  return user;
+}
 app.get('/api/admin/users', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireOwner(req, res)) return;
+  // The user list needs a second factor: a short-lived owner token from
+  // POST /api/admin/owner-unlock (owner password, 15 min expiry).
+  if (!ownerFromToken(req)) return res.status(403).json({ error: 'Owner unlock required — call POST /api/admin/owner-unlock with the owner password first (token valid 15 minutes).' });
   res.json({ users: db.users.map(publicUser) });
 });
 app.get('/api/admin/settings', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireOwner(req, res)) return;
   res.json({ settings: { dailyLimit: db.settings.dailyLimit, bkashNumber: db.settings.bkashNumber || '', currency: db.settings.currency || '৳', prices: db.settings.prices, plans: planList() } });
 });
 // Save all subscription prices + currency in one go (the Subscription
 // Prices form in the admin panel). Plans have only a price — no credit.
 app.post('/api/admin/prices', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireOwner(req, res)) return;
   const body = req.body || {};
   const prices = body.prices || {};
   for (const k of Object.keys(DEFAULT_SETTINGS.plans)) {
@@ -326,7 +376,7 @@ app.post('/api/admin/prices', (req, res) => {
 // Admin directly activates (admits) a plan for a user — no payment
 // request needed. plan 'free' removes the subscription again.
 app.post('/api/admin/activate-plan', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireOwner(req, res)) return;
   const target = db.users.find(u => u.id === req.body.userId);
   if (!target) return res.status(404).json({ error: 'User not found.' });
   const planId = req.body.plan;
@@ -342,7 +392,7 @@ app.post('/api/admin/activate-plan', (req, res) => {
 });
 // Block / unblock a user (blocked users cannot log in or generate).
 app.post('/api/admin/block', (req, res) => {
-  const admin = requireAdmin(req, res);
+  const admin = requireOwner(req, res);
   if (!admin) return;
   const target = db.users.find(u => u.id === req.body.userId);
   if (!target) return res.status(404).json({ error: 'User not found.' });
@@ -352,12 +402,13 @@ app.post('/api/admin/block', (req, res) => {
 });
 // Remove a user (not yourself, never the last admin).
 app.post('/api/admin/remove-user', (req, res) => {
-  const admin = requireAdmin(req, res);
+  const admin = requireOwner(req, res);
   if (!admin) return;
   const i = db.users.findIndex(u => u.id === req.body.userId);
   if (i < 0) return res.status(404).json({ error: 'User not found.' });
   const target = db.users[i];
   if (target.id === admin.id) return res.status(400).json({ error: 'নিজেকে মোছা যায় না।' });
+  if (target.isOwner) return res.status(400).json({ error: 'The owner cannot be removed. Transfer ownership first.' });
   if (target.isAdmin && db.users.filter(u => u.isAdmin).length <= 1) return res.status(400).json({ error: 'শেষ এডমিনকে মোছা যায় না।' });
   db.users.splice(i, 1);
   db.paymentRequests = db.paymentRequests.filter(r => r.userId !== target.id);
@@ -366,7 +417,7 @@ app.post('/api/admin/remove-user', (req, res) => {
 });
 // Admin's receiving bKash number (shown on the payment form).
 app.post('/api/admin/bkash', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireOwner(req, res)) return;
   const n = String((req.body && req.body.bkashNumber) || '').replace(/[\s-]/g, '');
   if (n && !isValidBkash(n)) return res.status(400).json({ error: 'সঠিক বিকাশ নম্বর দিন (11 সংখ্যা, 01 দিয়ে শুরু)।' });
   db.settings.bkashNumber = n; saveDb(db);
@@ -407,11 +458,12 @@ app.post('/api/admin/payment-requests/:id/reject', (req, res) => {
 // demote themselves, and the last admin cannot be demoted, so the app can
 // never be left without an admin.
 app.post('/api/admin/make-admin', (req, res) => {
-  const admin = requireAdmin(req, res);
+  const admin = requireOwner(req, res);
   if (!admin) return;
   const { userId, isAdmin } = req.body || {};
   const target = db.users.find(u => u.id === userId);
   if (!target) return res.status(404).json({ error: 'User not found.' });
+  if (target.isOwner && !isAdmin) return res.status(400).json({ error: 'Transfer ownership first.' });
   if (target.id === admin.id && !isAdmin) return res.status(400).json({ error: 'You cannot remove your own admin role.' });
   if (!isAdmin && db.users.filter(u => u.isAdmin).length <= 1) return res.status(400).json({ error: 'The last admin cannot be removed.' });
   target.isAdmin = !!isAdmin;
@@ -422,7 +474,7 @@ app.post('/api/admin/make-admin', (req, res) => {
 // set the global free daily limit when no userId is given.
 // Body: { userId, limit } — limit null (or remove:true) clears the override.
 app.post('/api/admin/limit', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireOwner(req, res)) return;
   if (req.body.userId) {
     const target = db.users.find(u => u.id === req.body.userId || u.email === req.body.userId);
     if (!target) return res.status(404).json({ error: 'User not found.' });
@@ -442,7 +494,7 @@ app.post('/api/admin/limit', (req, res) => {
   res.json({ ok: true, dailyLimit: db.settings.dailyLimit });
 });
 app.post('/api/admin/price', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireOwner(req, res)) return;
   for (const k of Object.keys(req.body.prices || {})) {
     if (db.settings.plans[k]) db.settings.plans[k].price = parseInt(req.body.prices[k], 10) || 0;
   }
@@ -459,6 +511,32 @@ app.post('/api/admin/unlock', (req, res) => {
   const { password } = req.body || {};
   if (!password || hashPassword(password, admin.salt) !== admin.hash) return res.status(401).json({ error: 'Wrong admin password.' });
   res.json({ ok: true });
+});
+
+// Owner unlock: the OWNER re-enters their password to get a short-lived
+// (15 min) owner token, required in the X-Owner-Token header to list
+// users (GET /api/admin/users). A sub-admin's password never unlocks
+// it — requireOwner already rejects non-owners with 403.
+app.post('/api/admin/owner-unlock', (req, res) => {
+  const owner = requireOwner(req, res);
+  if (!owner) return;
+  const { password } = req.body || {};
+  if (!password || hashPassword(password, owner.salt) !== owner.hash) return res.status(401).json({ error: 'Wrong owner password.' });
+  res.json({ ok: true, ownerToken: ownerTokenFor(owner), expiresIn: 900 });
+});
+// Transfer ownership to another admin. The old owner becomes a
+// sub-admin; there is always exactly one owner.
+app.post('/api/admin/transfer-ownership', (req, res) => {
+  const owner = requireOwner(req, res);
+  if (!owner) return;
+  const target = db.users.find(u => u.id === (req.body && req.body.userId));
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+  if (target.id === owner.id) return res.status(400).json({ error: 'You are already the owner.' });
+  if (!target.isAdmin) return res.status(400).json({ error: 'Ownership can only be transferred to an admin.' });
+  target.isOwner = true;
+  owner.isOwner = false;
+  saveDb(db);
+  res.json({ ok: true, user: publicUser(target) });
 });
 
 // Note: admin email/password change was removed by the owner — multiple
