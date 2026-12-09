@@ -11,9 +11,10 @@
 // ---- The rules this server enforces (do not weaken them) ----
 // 1. First registered user becomes admin. NO seeded demo admin; the
 //    preview demo login does NOT work here.
-// 2. SUBSCRIBERS ARE ALWAYS UNLIMITED: a user with an active plan has
-//    dailyLimit null — no daily limit is ever applied to them, and they
-//    generate without any credit system. Plans have only a price.
+// 2. SUBSCRIBERS AND THE OWNER ARE ALWAYS UNLIMITED: a user with an
+//    active plan, and the one owner (isOwner), have dailyLimit null —
+//    no daily limit is ever applied to them, and they generate without
+//    any credit system. Plans have only a price.
 // 3. NO CREDIT SYSTEM: there is no credit balance and no daily credit.
 //    Generation is gated ONLY by the daily limit below.
 // 4. FREE USERS: global free daily limit (admin-set, default 20) applies
@@ -170,9 +171,12 @@ function applyDailyRefresh(user) {
   if (user.usedDate !== today) { user.usedDate = today; user.usedToday = 0; return true; }
   return false;
 }
-// Effective daily limit: null = unlimited (subscribers only).
+// Effective daily limit: null = unlimited (subscribers AND the owner).
 // Free users: personal override wins, otherwise the global free limit.
+// The owner is always unlimited — even if a personal limit was set on
+// the owner account, it never applies (the owner check comes first).
 function effectiveDailyLimit(user) {
+  if (user.isOwner) return null;
   if (planActive(user)) return null;
   if (user.personalLimit != null) return user.personalLimit;
   return db.settings.dailyLimit;
@@ -319,8 +323,8 @@ app.post('/api/generate', (req, res) => {
   const designs = (req.body && req.body.designs) || [];
   if (!designs.length || designs.length > 50) return res.status(400).json({ error: '1-50 designs per request.' });
   // No credit system: only the daily limit gates generation.
-  // Subscribers (limit null) are unlimited; free users get their
-  // global or personal daily limit, reset each Dhaka day.
+  // Subscribers and the owner (limit null) are unlimited; free users
+  // get their global or personal daily limit, reset each Dhaka day.
   const limit = effectiveDailyLimit(user);
   if (limit != null && user.usedToday + designs.length > limit) {
     return res.status(429).json({ error: 'Daily limit reached. Limit: ' + limit + ', used today: ' + user.usedToday + '.' });
