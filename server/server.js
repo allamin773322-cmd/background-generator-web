@@ -9,8 +9,13 @@
 // first request after a pause can take ~30-60s to wake up.
 //
 // ---- The rules this server enforces (do not weaken them) ----
-// 1. First registered user becomes admin. NO seeded demo admin; the
-//    preview demo login does NOT work here.
+// 1. OWNER CLAIM (v2026.12.13a): registering first does NOT make anyone
+//    admin/owner. The one owner is claimed by registering with the secret
+//    OWNER_SETUP_CODE (Render Environment, 12+ chars, never in code/GitHub)
+//    in the setup-code field while no owner exists yet. A wrong code is
+//    rejected and creates no account; no code = normal free user. If the
+//    env var is missing/short, nobody can claim owner until it is set and
+//    the service redeployed — fail-closed, and recoverable. NO demo admin.
 // 2. SUBSCRIBERS AND THE OWNER ARE ALWAYS UNLIMITED: a user with an
 //    active plan, and the one owner (isOwner), have dailyLimit null —
 //    no daily limit is ever applied to them, and they generate without
@@ -25,7 +30,7 @@
 // 5. PAYMENT: a plan activates only after the admin approves the user's
 //    bKash payment request (transaction ID / last 4 digits), or after
 //    the admin directly activates it from the admin panel.
-// 6. ROLES: there is exactly one OWNER (the first registered user;
+// 6. ROLES: there is exactly one OWNER (claimed with OWNER_SETUP_CODE;
 //    isOwner=true) plus any number of sub-admins (isAdmin=true,
 //    isOwner=false). Sub-admins may approve/reject payment requests and
 //    unlock the panel with their own password; every other
@@ -33,15 +38,32 @@
 //    additionally needs a short-lived (15 min) owner token from
 //    POST /api/admin/owner-unlock. The owner can never be demoted or
 //    removed — transfer ownership first.
+// 7. THREE SEPARATE PASSWORDS (v2026.12.10d): each admin has a login
+//    password, a separate admin-panel password and (owner only) a
+//    separate owner password. The panel/owner unlocks NEVER accept the
+//    login password. Setting an admin/owner password that equals the
+//    login password — or the other separate password — is rejected
+//    server-side. Each is stored as its own PBKDF2 hash + salt on the
+//    user record (adminSalt/adminHash, ownerSalt/ownerHash); a user
+//    with no separate password set must set one before unlocking.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
 
 const PORT = process.env.PORT || 3000;
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-only-change-me';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET || JWT_SECRET.length < 32) {
+  throw new Error('JWT_SECRET is not set (or too short) — set a long random secret (32+ characters) in Render Environment and redeploy.');
+}
 const DB_DIR = path.join(__dirname, 'data');
-const DB_FILE = path.join(DB_DIR, 'db.json');
+const DB_FILE = path.join(DB_DIR, 'db-fresh-20261211.json'); // fresh start 2026-12-11: old db.json is ignored (Render free has no Shell)
+const OWNER_SETUP_CODE = process.env.OWNER_SETUP_CODE || '';
+function setupCodeMatches(input) {
+  if (!OWNER_SETUP_CODE || OWNER_SETUP_CODE.length < 12 || typeof input !== 'string' || !input) return false;
+  const a = Buffer.from(input), b = Buffer.from(OWNER_SETUP_CODE);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 fs.mkdirSync(DB_DIR, { recursive: true });
 
 const PLAN_DEFS = [
@@ -90,6 +112,10 @@ function loadDb() {
       if (u.planExpires === undefined) u.planExpires = null;
       if (u.blocked === undefined) u.blocked = false;
       if (u.isOwner === undefined) u.isOwner = false;
+      if (u.adminSalt === undefined) u.adminSalt = null;
+      if (u.adminHash === undefined) u.adminHash = null;
+      if (u.ownerSalt === undefined) u.ownerSalt = null;
+      if (u.ownerHash === undefined) u.ownerHash = null;
       if (!u.plan) u.plan = 'free';
     }
     // Owner migration: exactly one owner. If no user has isOwner yet
@@ -190,6 +216,8 @@ function publicUser(u) {
     hasPersonalLimit: u.personalLimit != null,
     isAdmin: !!u.isAdmin,
     isOwner: !!u.isOwner,
+    hasAdminPassword: !!u.adminHash, // a separate admin-panel password is set
+    hasOwnerPassword: !!u.ownerHash, // a separate owner password is set
     plan: u.plan || 'free',
     planActive: planActive(u),
     planExpires: u.planExpires || null,
@@ -206,28 +234,71 @@ function planList() {
 
 const app = express();
 app.use(express.json());
+
+// Minimal in-memory rate limit: 5 attempts per IP per 15 minutes on
+// login/register (no new dependency). Applied as route middleware below.
+const loginAttempts = new Map();
+function authRateLimit(req, res, next) {
+  const key = req.ip || 'unknown';
+  const now = Date.now();
+  const list = (loginAttempts.get(key) || []).filter(t => now - t < 15 * 60 * 1000);
+  if (list.length >= 5) return res.status(429).json({ error: 'Too many attempts — try again in 15 minutes.' });
+  list.push(now); loginAttempts.set(key, list);
+  next();
+}
+// Separate budget for the panel/owner unlock + set-password endpoints:
+// 10 FAILED attempts per IP per 15 minutes. Only failures count —
+// a successful call never consumes the budget — so the legitimate
+// fresh-setup sequence (set admin password, unlock, set owner
+// password, owner-unlock) can never lock the owner out, while
+// guessing panel passwords is still throttled. Kept apart from the
+// login budget so panel tries and login tries do not eat each other.
+const panelAttempts = new Map();
+function panelRateLimit(req, res, next) {
+  const key = req.ip || 'unknown';
+  const now = Date.now();
+  const list = (panelAttempts.get(key) || []).filter(t => now - t < 15 * 60 * 1000);
+  if (list.length >= 10) return res.status(429).json({ error: 'Too many attempts — try again in 15 minutes.' });
+  res.on('finish', () => {
+    if (res.statusCode >= 400 && res.statusCode !== 429) {
+      const l = (panelAttempts.get(key) || []).filter(t => Date.now() - t < 15 * 60 * 1000);
+      l.push(Date.now()); panelAttempts.set(key, l);
+    }
+  });
+  next();
+}
 app.use((req, res, next) => { res.header('Access-Control-Allow-Origin', '*'); res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Owner-Token'); res.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS'); if (req.method === 'OPTIONS') return res.sendStatus(204); next(); });
 app.get('/api/health', (req, res) => res.json({ ok: true }));
 
-app.post('/api/register', (req, res) => {
-  const { name, email, password } = req.body || {};
+app.post('/api/register', authRateLimit, (req, res) => {
+  const { name, email, password, setupCode } = req.body || {};
   if (!email || !password || password.length < 6) return res.status(400).json({ error: 'Email and a 6+ character password are required.' });
   if (db.users.find(u => u.email === email)) return res.status(400).json({ error: 'Email already registered.' });
+  // Owner claim: only with the secret setup code, only while no owner exists.
+  // Registering first alone gives nothing — a normal free account.
+  const hasOwner = db.users.some(u => u.isOwner);
+  const wantsOwner = typeof setupCode === 'string' && setupCode.length > 0;
+  if (wantsOwner && !hasOwner && !setupCodeMatches(setupCode)) {
+    return res.status(400).json({ error: 'মালিক সেটআপ কোড ভুল — অ্যাকাউন্ট তৈরি হয়নি। কোডটা ঠিক করে আবার রেজিস্টার করুন।' });
+  }
+  const claimOwner = wantsOwner && !hasOwner && setupCodeMatches(setupCode);
   const salt = crypto.randomBytes(16).toString('hex');
   const today = dhakaDate();
   const user = {
     id: 'u' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36),
     name: name || 'User', email, salt, hash: hashPassword(password, salt),
+    adminSalt: null, adminHash: null, // separate admin-panel password (set later, must differ from login)
+    ownerSalt: null, ownerHash: null, // separate owner password (owner only, set later)
     personalLimit: null, usedToday: 0, usedDate: today,
-    isAdmin: db.users.length === 0, // FIRST registered user is admin — no demo admin
-    isOwner: db.users.length === 0, // ... and the OWNER (exactly one owner)
+    isAdmin: claimOwner, // admin only via owner claim (setup code) or owner promotion
+    isOwner: claimOwner, // exactly one owner, claimed with OWNER_SETUP_CODE
     plan: 'free', planExpires: null, blocked: false,
   };
   db.users.push(user); saveDb(db);
   res.json({ user: publicUser(user), token: tokenFor(user) });
 });
 
-app.post('/api/login', (req, res) => {
+app.post('/api/login', authRateLimit, (req, res) => {
   const { email, password } = req.body || {};
   const user = db.users.find(u => u.email === email);
   if (!user || hashPassword(password, user.salt) !== user.hash) return res.status(401).json({ error: 'Wrong email or password.' });
@@ -433,10 +504,13 @@ app.get('/api/admin/payment-requests', (req, res) => {
   res.json({ requests: db.paymentRequests.slice().reverse() });
 });
 // Approve a payment request: the plan becomes active (unlimited).
+// A sub-admin may approve other people's requests, never their own.
 app.post('/api/admin/payment-requests/:id/approve', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const r = db.paymentRequests.find(x => x.id === req.params.id);
   if (!r) return res.status(404).json({ error: 'Request not found.' });
+  if (r.userId === admin.id) return res.status(403).json({ error: 'You cannot approve your own payment request — the owner must approve it.' });
   if (r.status !== 'pending') return res.status(400).json({ error: 'এই আবেদনটি ইতিমধ্যে ' + r.status + '।' });
   const target = db.users.find(u => u.id === r.userId);
   if (!target) return res.status(404).json({ error: 'User not found.' });
@@ -448,10 +522,13 @@ app.post('/api/admin/payment-requests/:id/approve', (req, res) => {
   res.json({ ok: true, user: publicUser(target) });
 });
 // Reject a payment request: the plan stays free.
+// Same self-decision rule as approve, kept uniform.
 app.post('/api/admin/payment-requests/:id/reject', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const r = db.paymentRequests.find(x => x.id === req.params.id);
   if (!r) return res.status(404).json({ error: 'Request not found.' });
+  if (r.userId === admin.id) return res.status(403).json({ error: 'You cannot reject your own payment request — the owner must decide it.' });
   if (r.status !== 'pending') return res.status(400).json({ error: 'এই আবেদনটি ইতিমধ্যে ' + r.status + '।' });
   r.status = 'rejected'; r.decidedAt = new Date().toISOString();
   saveDb(db);
@@ -506,26 +583,78 @@ app.post('/api/admin/price', (req, res) => {
   saveDb(db); res.json({ ok: true, prices: db.settings.prices, plans: planList() });
 });
 
-// Verify the admin's password server-side before opening the admin panel.
-// The frontend must call this (re-entering the password) — a session
-// token alone is not enough to see the user list.
-app.post('/api/admin/unlock', (req, res) => {
+// ---- Three separate passwords (v2026.12.10d) ----
+// The admin-panel password and the owner password are SEPARATE from
+// the login password: the unlock endpoints never accept the login
+// password. A new separate password is rejected when it equals the
+// login password or the other separate password (checked by hashing
+// with each stored salt). Changing an already-set separate password
+// requires the current one.
+function hashMatches(password, salt, hash) {
+  return !!password && !!salt && !!hash && hashPassword(password, salt) === hash;
+}
+function setSeparatePassword(user, kind, password, currentPassword) {
+  // kind: 'admin' (adminSalt/adminHash) or 'owner' (ownerSalt/ownerHash).
+  const saltKey = kind + 'Salt', hashKey = kind + 'Hash';
+  const label = kind === 'admin' ? 'এডমিন পাসওয়ার্ড' : 'মালিকের পাসওয়ার্ড';
+  if (!password || password.length < 6) return { error: label + ' কমপক্ষে ৬ অক্ষরের হতে হবে।' };
+  if (user[hashKey]) {
+    if (!hashMatches(currentPassword, user[saltKey], user[hashKey])) return { error: 'বর্তমান ' + label + ' ভুল — বদলাতে হলে আগেরটা দিন।', status: 401 };
+  }
+  if (hashMatches(password, user.salt, user.hash)) return { error: label + ' লগইন পাসওয়ার্ডের মতো হতে পারবে না — আলাদা পাসওয়ার্ড দিন।' };
+  const otherKind = kind === 'admin' ? 'owner' : 'admin';
+  if (hashMatches(password, user[otherKind + 'Salt'], user[otherKind + 'Hash'])) {
+    return { error: label + ' অন্য পাসওয়ার্ডটির মতো হতে পারবে না — আলাদা পাসওয়ার্ড দিন।' };
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  user[saltKey] = salt; user[hashKey] = hashPassword(password, salt);
+  saveDb(db);
+  return { ok: true };
+}
+// Set/change the admin-panel password (any admin, for their own account).
+app.post('/api/admin/set-admin-password', panelRateLimit, (req, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const body = req.body || {};
+  const r = setSeparatePassword(admin, 'admin', body.password, body.currentPassword);
+  if (r.error) return res.status(r.status || 400).json({ error: r.error });
+  res.json({ ok: true, hasAdminPassword: true });
+});
+// Set/change the owner password (owner only, for their own account).
+app.post('/api/admin/set-owner-password', panelRateLimit, (req, res) => {
+  const owner = requireOwner(req, res);
+  if (!owner) return;
+  const body = req.body || {};
+  const r = setSeparatePassword(owner, 'owner', body.password, body.currentPassword);
+  if (r.error) return res.status(r.status || 400).json({ error: r.error });
+  res.json({ ok: true, hasOwnerPassword: true });
+});
+
+// Verify the admin's SEPARATE admin-panel password server-side before
+// opening the admin panel. The login password never unlocks it — a
+// user with no admin password set must set one first (see
+// POST /api/admin/set-admin-password). A session token alone is not
+// enough to see the user list.
+app.post('/api/admin/unlock', panelRateLimit, (req, res) => {
   const admin = requireAdmin(req, res);
   if (!admin) return;
   const { password } = req.body || {};
-  if (!password || hashPassword(password, admin.salt) !== admin.hash) return res.status(401).json({ error: 'Wrong admin password.' });
+  if (!admin.adminHash) return res.status(400).json({ error: 'এডমিন পাসওয়ার্ড এখনো সেট করা হয়নি — আগে আলাদা এডমিন পাসওয়ার্ড সেট করুন (লগইন পাসওয়ার্ড থেকে আলাদা হতে হবে)।', code: 'ADMIN_PASSWORD_NOT_SET' });
+  if (!hashMatches(password, admin.adminSalt, admin.adminHash)) return res.status(401).json({ error: 'Wrong admin password.' });
   res.json({ ok: true });
 });
 
-// Owner unlock: the OWNER re-enters their password to get a short-lived
-// (15 min) owner token, required in the X-Owner-Token header to list
-// users (GET /api/admin/users). A sub-admin's password never unlocks
-// it — requireOwner already rejects non-owners with 403.
-app.post('/api/admin/owner-unlock', (req, res) => {
+// Owner unlock: the OWNER re-enters their SEPARATE owner password to
+// get a short-lived (15 min) owner token, required in the X-Owner-Token
+// header to list users (GET /api/admin/users). The login password and
+// the admin-panel password never unlock it. A sub-admin's password
+// never unlocks it — requireOwner already rejects non-owners with 403.
+app.post('/api/admin/owner-unlock', panelRateLimit, (req, res) => {
   const owner = requireOwner(req, res);
   if (!owner) return;
   const { password } = req.body || {};
-  if (!password || hashPassword(password, owner.salt) !== owner.hash) return res.status(401).json({ error: 'Wrong owner password.' });
+  if (!owner.ownerHash) return res.status(400).json({ error: 'মালিকের পাসওয়ার্ড এখনো সেট করা হয়নি — আগে আলাদা মালিকের পাসওয়ার্ড সেট করুন (লগইন ও এডমিন পাসওয়ার্ড থেকে আলাদা হতে হবে)।', code: 'OWNER_PASSWORD_NOT_SET' });
+  if (!hashMatches(password, owner.ownerSalt, owner.ownerHash)) return res.status(401).json({ error: 'Wrong owner password.' });
   res.json({ ok: true, ownerToken: ownerTokenFor(owner), expiresIn: 900 });
 });
 // Transfer ownership to another admin. The old owner becomes a

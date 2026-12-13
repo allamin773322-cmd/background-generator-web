@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Background Generator — ব্যাকগ্রাউন্ড জেনারেটর</title>
-<link rel="stylesheet" href="styles.css?v=20261210b">
+<link rel="stylesheet" href="styles.css?v=20261213a">
 </head>
 <body>
 <header>
@@ -29,12 +29,15 @@
       <div><label>পাসওয়ার্ড / Password</label><div class="pw-wrap"><input id="passwordInput" type="password" placeholder="••••••••" autocomplete="current-password"><button type="button" class="pw-eye" id="togglePwBtn" title="পাসওয়ার্ড দেখান">👁</button></div></div>
     </div>
     <div class="row" style="margin-top:12px">
+      <div><label>মালিক সেটআপ কোড / Owner setup code (শুধু মালিকের জন্য — অন্যরা খালি রাখুন)</label><input id="setupCodeInput" type="password" placeholder="খালি রাখুন" autocomplete="off"></div>
+    </div>
+    <div class="row" style="margin-top:12px">
       <button type="button" id="loginBtn">লগইন</button>
       <button type="button" id="registerBtn" class="secondary">রেজিস্টার</button>
       <button type="button" id="logoutBtn" class="secondary hidden">লগআউট</button>
     </div>
     <p class="note" id="authMsg"></p>
-    <p class="note">Demo মোডে যেকোনো নাম/ইমেইল দিয়ে লগইন করা যায়, কিন্তু Demo মোডে এডমিন প্যানেল খোলে না। আসল সার্ভারে পাসওয়ার্ড PBKDF2 হ্যাশে থাকে, কখনো প্লেইন টেক্সটে নয়। সার্ভারে কোনো ডেমো এডমিন নেই — প্রথম রেজিস্টার করা ইউজারই এডমিন হয়।</p>
+    <p class="note">Demo মোডে যেকোনো নাম/ইমেইল দিয়ে লগইন করা যায়, কিন্তু Demo মোডে এডমিন প্যানেল খোলে না। আসল সার্ভারে পাসওয়ার্ড PBKDF2 হ্যাশে থাকে, কখনো প্লেইন টেক্সটে নয়। সার্ভারে কোনো ডেমো এডমিন নেই — আগে রেজিস্টার করলেই কেউ এডমিন/মালিক হয় না; মালিক হতে মালিকের গোপন সেটআপ কোড লাগে।</p>
   </section>
 
   <p class="note" id="publicNote">ডিজাইন বানাতে লগইন করুন — ফ্রি রেজিস্টার করুন।</p>
@@ -136,12 +139,18 @@
 
   <section class="card hidden" id="tab-admin">
     <h2>এডমিন প্যানেল — Admin Panel</h2>
-    <p class="note">শুধু এডমিন দেখতে পারেন। প্যানেল খুলতে এডমিন পাসওয়ার্ড আবার দিতে হবে (সার্ভারে যাচাই হয়)।</p>
+    <p class="note">শুধু এডমিন দেখতে পারেন। প্যানেল খুলতে <b>আলাদা এডমিন পাসওয়ার্ড</b> দিতে হবে — এটা লগইন পাসওয়ার্ড নয়, লগইন পাসওয়ার্ড দিয়ে প্যানেল খুলবে না (সার্ভারে যাচাই হয়)।</p>
     <div class="row">
       <div><label>এডমিন পাসওয়ার্ড / Admin password</label><div class="pw-wrap"><input id="adminPwInput" type="password" autocomplete="current-password"><button type="button" class="pw-eye" id="toggleAdminPwBtn" title="পাসওয়ার্ড দেখান">👁</button></div></div>
       <div><label>&nbsp;</label><button type="button" id="unlockAdminBtn" class="secondary">এডমিন প্যানেল আনলক করুন</button></div>
     </div>
     <p class="note" id="unlockMsg"></p>
+    <div class="row">
+      <div><label>নতুন এডমিন পাসওয়ার্ড সেট করুন (লগইন পাসওয়ার্ড থেকে আলাদা হতে হবে)</label><div class="pw-wrap"><input id="newAdminPwInput" type="password" autocomplete="new-password" placeholder="নতুন এডমিন পাসওয়ার্ড"><button type="button" class="pw-eye" id="toggleNewAdminPwBtn" title="পাসওয়ার্ড দেখান">👁</button></div></div>
+      <div><label>বর্তমান এডমিন পাসওয়ার্ড (শুধু বদলাতে চাইলে)</label><div class="pw-wrap"><input id="curAdminPwInput" type="password" autocomplete="current-password" placeholder="আগের এডমিন পাসওয়ার্ড"><button type="button" class="pw-eye" id="toggleCurAdminPwBtn" title="পাসওয়ার্ড দেখান">👁</button></div></div>
+      <div><label>&nbsp;</label><button type="button" id="setAdminPwBtn" class="secondary">এডমিন পাসওয়ার্ড সেট করুন</button></div>
+    </div>
+    <p class="note" id="setAdminPwMsg"></p>
     <div id="adminBody" class="hidden">
     <p class="note hidden" id="subAdminNote">আপনি সাব-এডমিন — শুধু পেমেন্ট আবেদন অ্যাপ্রুভ/রিজেক্ট করতে পারবেন।</p>
     <div id="pricesSection">
@@ -183,6 +192,12 @@
       <div><label>&nbsp;</label><button type="button" id="refreshUsersBtn" class="secondary hidden">রিফ্রেশ করুন</button></div>
     </div>
     <p class="note" id="ownerUnlockMsg"></p>
+    <div class="row">
+      <div><label>নতুন মালিকের পাসওয়ার্ড সেট করুন (লগইন ও এডমিন পাসওয়ার্ড থেকে আলাদা হতে হবে)</label><div class="pw-wrap"><input id="newOwnerPwInput" type="password" autocomplete="new-password" placeholder="নতুন মালিকের পাসওয়ার্ড"><button type="button" class="pw-eye" id="toggleNewOwnerPwBtn" title="পাসওয়ার্ড দেখান">👁</button></div></div>
+      <div><label>বর্তমান মালিকের পাসওয়ার্ড (শুধু বদলাতে চাইলে)</label><div class="pw-wrap"><input id="curOwnerPwInput" type="password" autocomplete="current-password" placeholder="আগের মালিকের পাসওয়ার্ড"><button type="button" class="pw-eye" id="toggleCurOwnerPwBtn" title="পাসওয়ার্ড দেখান">👁</button></div></div>
+      <div><label>&nbsp;</label><button type="button" id="setOwnerPwBtn" class="secondary">মালিকের পাসওয়ার্ড সেট করুন</button></div>
+    </div>
+    <p class="note" id="setOwnerPwMsg"></p>
     <p class="note" id="usersCount"></p>
     <div id="adminUsers"></div>
     </div>
@@ -197,19 +212,19 @@
     </div>
     <div id="multiAdminSection">
     <h3 style="margin-top:20px">একাধিক এডমিন — Multiple admins</h3>
-    <p class="note">শুধু মালিক (owner) দাম, লিমিট, ইউজার আর ক্যাটাগরি বদলাতে পারেন। কোনো ইউজারকে সাব-এডমিন করতে তার সারির "এডমিন করুন" বাটন চাপুন — সেও এডমিন প্যানেল খুলতে পারবে, কিন্তু শুধু পেমেন্ট আবেদন অ্যাপ্রুভ/রিজেক্ট করতে পারবে। প্রত্যেক এডমিন নিজের পাসওয়ার্ড দিয়ে প্যানেল আনলক করে। নিজের এডমিন সরানো যায় না, আর শেষ এডমিনকে সরানো যায় না। শুধু বিশ্বস্ত লোককে এডমিন করুন। মালিকানা বদলাতে কোনো এডমিনের সারিতে "মালিকানা দিন" চাপুন।</p>
+    <p class="note">শুধু মালিক (owner) দাম, লিমিট, ইউজার আর ক্যাটাগরি বদলাতে পারেন। কোনো ইউজারকে সাব-এডমিন করতে তার সারির "এডমিন করুন" বাটন চাপুন — সেও এডমিন প্যানেল খুলতে পারবে, কিন্তু শুধু পেমেন্ট আবেদন অ্যাপ্রুভ/রিজেক্ট করতে পারবে। প্রত্যেক এডমিন নিজের আলাদা এডমিন পাসওয়ার্ড (লগইন পাসওয়ার্ড থেকে আলাদা) দিয়ে প্যানেল আনলক করে, আর মালিক ইউজার তালিকা খুলতে নিজের আলাদা মালিকের পাসওয়ার্ড দেয়। নিজের এডমিন সরানো যায় না, আর শেষ এডমিনকে সরানো যায় না। শুধু বিশ্বস্ত লোককে এডমিন করুন। মালিকানা বদলাতে কোনো এডমিনের সারিতে "মালিকানা দিন" চাপুন।</p>
     </div>
     <p class="note" id="adminMsg"></p>
     </div>
   </section>
   </div>
 </main>
-<footer>Background Generator • Microstock-ready • Demo মোডে ইউনিকনেস শুধু এই ব্রাউজারে; সার্ভারে গ্লোবাল ইউনিকনেস নিশ্চিত হয়। • ভার্সন v2026.12.10b</footer>
+<footer>Background Generator • Microstock-ready • Demo মোডে ইউনিকনেস শুধু এই ব্রাউজারে; সার্ভারে গ্লোবাল ইউনিকনেস নিশ্চিত হয়। • ভার্সন v2026.12.13a</footer>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script src="config.js?v=20261210b"></script>
-<script src="categories.js?v=20261210b"></script>
-<script src="generator.js?v=20261210b"></script>
-<script src="batch.js?v=20261210b"></script>
-<script src="app.js?v=20261210b"></script>
+<script src="config.js?v=20261213a"></script>
+<script src="categories.js?v=20261213a"></script>
+<script src="generator.js?v=20261213a"></script>
+<script src="batch.js?v=20261213a"></script>
+<script src="app.js?v=20261213a"></script>
 </body>
 </html>

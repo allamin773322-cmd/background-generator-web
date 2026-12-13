@@ -11,7 +11,7 @@
 //   To give one user more, the admin raises that user's personal limit.
 (function () {
   'use strict';
-  console.log('Background Generator v2026.12.10b');
+  console.log('Background Generator v2026.12.13a');
   var API = (window.BG_CONFIG && window.BG_CONFIG.apiUrl || '').replace(/\/$/, '');
   var store = {
     get: function (k, d) { try { var v = localStorage.getItem('bg_' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -653,9 +653,10 @@
     var pw = $('passwordInput').value;
     if (!email || !pw) { $('authMsg').textContent = 'ইমেইল ও পাসওয়ার্ড দিন।'; return; }
     if (API) {
-      api(isRegister ? '/api/register' : '/api/login', { method: 'POST', body: JSON.stringify({ name: name, email: email, password: pw }) })
+      var setupCode = isRegister ? $('setupCodeInput').value : '';
+      api(isRegister ? '/api/register' : '/api/login', { method: 'POST', body: JSON.stringify({ name: name, email: email, password: pw, setupCode: setupCode }) })
         .then(function (j) {
-          applyUser(j.user); state.token = j.token; state.adminUnlocked = false; save(); refreshStats(); loadMyRequests();
+          applyUser(j.user); state.token = j.token; $('setupCodeInput').value = ''; state.adminUnlocked = false; save(); refreshStats(); loadMyRequests();
           $('authMsg').textContent = 'স্বাগতম, ' + j.user.name + '!' + (j.user.planActive ? ' আপনার প্ল্যান আনলিমিটেড।' : ' আজ আপনি ' + (j.user.dailyLimit || 0) + 'টি পর্যন্ত বানাতে পারবেন।');
         }).catch(function (e) { $('authMsg').textContent = 'ত্রুটি: ' + e.message; });
       return;
@@ -684,6 +685,33 @@
   bindPwToggle('togglePwBtn', 'passwordInput');
   bindPwToggle('toggleAdminPwBtn', 'adminPwInput');
   bindPwToggle('toggleOwnerPwBtn', 'ownerPwInput');
+  bindPwToggle('toggleNewAdminPwBtn', 'newAdminPwInput');
+  bindPwToggle('toggleCurAdminPwBtn', 'curAdminPwInput');
+  bindPwToggle('toggleNewOwnerPwBtn', 'newOwnerPwInput');
+  bindPwToggle('toggleCurOwnerPwBtn', 'curOwnerPwInput');
+  // Set/change the SEPARATE admin-panel password (must differ from the
+  // login password and from the owner password — the server rejects a
+  // match). First-time set needs no current password; changing needs it.
+  $('setAdminPwBtn').onclick = function () {
+    var pw = $('newAdminPwInput').value;
+    var cur = $('curAdminPwInput').value;
+    if (!pw) { $('setAdminPwMsg').textContent = 'নতুন এডমিন পাসওয়ার্ড লিখুন।'; return; }
+    if (!API) { $('setAdminPwMsg').textContent = 'Demo মোডে এডমিন পাসওয়ার্ড সেট হয় না — সার্ভার চালু করুন।'; return; }
+    api('/api/admin/set-admin-password', { method: 'POST', body: JSON.stringify({ password: pw, currentPassword: cur || undefined }) })
+      .then(function () { $('newAdminPwInput').value = ''; $('curAdminPwInput').value = ''; $('setAdminPwMsg').textContent = 'এডমিন পাসওয়ার্ড সেট হয়েছে — এখন থেকে এই পাসওয়ার্ড দিয়ে প্যানেল আনলক করবেন, লগইন পাসওয়ার্ড দিয়ে নয়। লিখে রাখুন।'; })
+      .catch(function (e) { $('setAdminPwMsg').textContent = 'ত্রুটি: ' + e.message; });
+  };
+  // Set/change the SEPARATE owner password (owner only; must differ
+  // from the login password and from the admin-panel password).
+  $('setOwnerPwBtn').onclick = function () {
+    var pw = $('newOwnerPwInput').value;
+    var cur = $('curOwnerPwInput').value;
+    if (!pw) { $('setOwnerPwMsg').textContent = 'নতুন মালিকের পাসওয়ার্ড লিখুন।'; return; }
+    if (!API) { $('setOwnerPwMsg').textContent = 'Demo মোডে মালিকের পাসওয়ার্ড সেট হয় না — সার্ভার চালু করুন।'; return; }
+    api('/api/admin/set-owner-password', { method: 'POST', body: JSON.stringify({ password: pw, currentPassword: cur || undefined }) })
+      .then(function () { $('newOwnerPwInput').value = ''; $('curOwnerPwInput').value = ''; $('setOwnerPwMsg').textContent = 'মালিকের পাসওয়ার্ড সেট হয়েছে — এখন থেকে এই পাসওয়ার্ড দিয়ে ইউজার তালিকা খুলবেন। লিখে রাখুন।'; })
+      .catch(function (e) { $('setOwnerPwMsg').textContent = 'ত্রুটি: ' + e.message; });
+  };
   // My Designs: show the next 24 cards.
   $('loadMoreMyBtn').onclick = function () { appendMyPage(); };
   // Owner unlock for the user list (owner only, token kept in memory).
